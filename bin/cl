@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# cl - front door for claude-code-tools: "cl relay x" runs lib/relay x.
+# Works through a symlink (~/.local/bin/cl -> this file).
+set -u
+here=$(dirname "$(readlink -f "$0")")
+lib=$here/../lib
+sub=${1:-}
+case $sub in
+    ''|-h|--help|help)
+        cat <<'EOF'
+cl - small tools for Claude Code sessions
+
+  cl ctx-guard        PostToolUse hook: hand over to a fresh session at ~150k context
+  cl relay HANDOFF    open the next session on a handoff file, in a new tmux window
+  cl relay set ...    relay knobs: count, 5-hour %, weekly %
+  cl cache-gate       UserPromptSubmit hook: no auto-continue on a cold cache
+  cl statusline       statusLine command: records the real 5-hour / weekly usage %
+  cl ttl [5m|1h|auto] prompt-cache TTL per folder, and what each session really uses
+  cl checks           SessionStart/Stop hooks: run a project's init.sh / check.sh
+EOF
+        exit 0 ;;
+esac
+if [[ $sub != *[./]* && -x $lib/$sub ]]; then
+    shift
+    exec "$lib/$sub" "$@"
+fi
+echo "cl: no subcommand '$sub' (cl help)" >&2
+exit 2

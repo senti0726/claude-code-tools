@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""cl cache-gate - don't auto-continue a cold session after a limit reset.
+
+A Claude Code UserPromptSubmit hook (install.sh wires it).
+
+autoContinueAtUsageLimit (on in settings.json) makes a session that a usage
+limit stopped wait for the reset and then carry on by itself. That is right
+when its prompt cache is still warm. When it is cold, the first request after
+the reset re-writes the whole conversation at 2x the base input price - a 150k
+session costs ~300k tokens' worth before doing anything - and it happens at
+3 a.m. without anyone deciding the session was worth it. So: warm, it goes
+through; cold, the continuation is blocked and the session sits at its prompt
+for a human to look at and decide between continuing and starting fresh.
+
+Only Claude's own injected turns are touched: the hook input's `source` is
+"system" for auto-continuations (also for task notifications and peer
+messages), and the gate additionally needs the session's last model entry to
+be a usage-limit refusal (`"error": "rate_limit"`). Anything typed by a person,
+or by a keep-warm script, has source "user" and is never blocked.
+
+Warm/cold comes from claude_cache.py: last successful request + its TTL. A
+limit usually lasts hours and nothing can keep a cache warm through it (every
+request is refused, so nothing is read), so in practice only a session that hit
+the limit within the TTL before the reset gets through.
+
+Exit 2 blocks the prompt; stderr is what Claude Code shows for it.
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+
+def main():
+    try:
+        hook = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if hook.get("source") != "system":
+        return 0
+    import claude_cache
+    path = hook.get("transcript_path") or ""
+    st = claude_cache.read_state(path) if path else None
+    if not st or not st["limited"]:
+        return 0
+    age = time.time() - st["last"]
+    if age < st["ttl"]:
+        return 0
+    hours = age / 3600
+    print(f"cl cache-gate: not auto-continuing after the usage-limit "
+          f"reset - the prompt cache went cold ({hours:.1f} h since the last "
+          f"request, TTL {st['ttl'] // 60} min), so continuing would re-write "
+          f"the whole conversation. Continue by hand if it is worth it, or "
+          f"start fresh.", file=sys.stderr)
+    log = os.path.join(claude_cache.STATE_DIR, "log")
+    try:
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a") as f:
+            f.write(f"{time.strftime('%F %T')} gate blocked auto-continue "
+                    f"{hook.get('session_id', '?')} cold {hours:.1f} h\n")
+    except OSError:
+        pass
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

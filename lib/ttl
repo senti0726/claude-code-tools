@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""cl ttl -- switch Claude Code's prompt-cache TTL between 5m and 1h.
+
+  cl ttl                         every running session: folder, setting, last real TTL
+  cl ttl 5m|1h|auto [DIR|%PANE]  set it for one folder (default: this folder)
+  cl ttl default 5m|1h|auto      set the machine-wide default (~/.claude/settings.json)
+
+How it works (tested with Claude Code 2.1.x): Claude Code watches
+<dir>/.claude/settings.local.json, so a running session picks the new TTL up
+on its NEXT turn, no restart needed. A `--settings` file is NOT watched, and
+CLAUDE_CODE_PROMPT_CACHE_TTL in a session's environment beats every file.
+
+Two costs to know:
+  * The setting is per FOLDER, not per session: every Claude in that folder
+    switches. Sessions started in ~ share ~/.claude/settings.local.json.
+  * Switching throws the current cache away: the next turn rewrites the whole
+    context at the new price (1h = 2x input, 5m = 1.25x). So switch BEFORE a
+    long break only if you'd otherwise come back cold, not "just in case".
+"""
+import glob, json, os, re, sys, tempfile
+
+HOME = os.path.expanduser("~")
+USER = f"{HOME}/.claude/settings.json"
+VALID = {"5m", "1h", "auto"}
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".ttl-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    if os.path.exists(path):
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+
+
+def sessions():
+    out = []
+    for p in glob.glob(f"{HOME}/.claude/sessions/*.json"):
+        try:
+            s = json.load(open(p))
+            os.kill(int(s["pid"]), 0)
+        except Exception:
+            continue
+        s["pane"] = (s.get("tmux") or "").rsplit(".", 1)[-1] if s.get("tmux") else ""
+        out.append(s)
+    return out
+
+
+def env_ttl(pid):
+    try:
+        env = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+    except OSError:
+        return None
+    for e in env:
+        if e.startswith(b"CLAUDE_CODE_PROMPT_CACHE_TTL="):
+            return e.split(b"=", 1)[1].decode()
+    return None
+
+
+def configured(cwd, pid=None):
+    """(value, where) by Claude Code's precedence: env > local > project > user."""
+    if pid and (v := env_ttl(pid)):
+        return v, "env (can't switch mid-session)"
+    for path, where in ((f"{cwd}/.claude/settings.local.json", "folder"),
+                        (f"{cwd}/.claude/settings.json", "folder (shared)"),
+                        (USER, "default")):
+        v = load(path).get("promptCacheTtl")
+        if v:
+            return v, where
+    return "auto", "auto = 1h on the subscription"
+
+
+def last_real(cwd, sid):
+    slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    path = f"{HOME}/.claude/projects/{slug}/{sid}.jsonl"
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 400_000))
+            tail = f.read().decode(errors="replace")
+    except OSError:
+        return "-"
+    for m in reversed(re.findall(r'"cache_creation":\{([^}]*)\}', tail)):
+        h = re.search(r'ephemeral_1h_input_tokens":(\d+)', m)
+        s = re.search(r'ephemeral_5m_input_tokens":(\d+)', m)
+        h, s = int(h.group(1)) if h else 0, int(s.group(1)) if s else 0
+        if h or s:
+            return "1h" if h >= s else "5m"
+    return "-"
+
+
+def status():
+    rows = sessions()
+    if not rows:
+        print("no running Claude sessions")
+    for s in sorted(rows, key=lambda r: r.get("tmux") or ""):
+        v, where = configured(s["cwd"], s["pid"])
+        cwd = s["cwd"].replace(HOME, "~")
+        print(f"{s['pane'] or '-':>5}  {s.get('name','')[:22]:22}  {cwd[:34]:34}  set {v:<4} ({where})  last turn {last_real(s['cwd'], s['sessionId'])}")
+    print(f"\ndefault: {load(USER).get('promptCacheTtl', 'auto')}   change: cl ttl 5m|1h [DIR|%PANE]")
+
+
+def target_dir(arg):
+    if not arg:
+        return os.getcwd()
+    if arg.startswith("%"):
+        for s in sessions():
+            if s["pane"] == arg:
+                return s["cwd"]
+        sys.exit(f"cl ttl: no Claude session in tmux pane {arg}")
+    d = os.path.abspath(os.path.expanduser(arg))
+    if not os.path.isdir(d):
+        sys.exit(f"cl ttl: not a folder: {arg}")
+    return d
+
+
+def put(path, value):
+    data = load(path)
+    if value == "auto":
+        data.pop("promptCacheTtl", None)
+    else:
+        data["promptCacheTtl"] = value
+    save(path, data)
+
+
+def main(a):
+    if not a or a[0] in ("status", "-l"):
+        return status()
+    if a[0] in ("-h", "--help", "help"):
+        return print(__doc__.strip())
+    if a[0] == "default":
+        if len(a) < 2 or a[1] not in VALID:
+            sys.exit("usage: cl ttl default 5m|1h|auto")
+        put(USER, a[1])
+        return print(f"default TTL -> {a[1]} (new turns in every folder without its own setting)")
+    if a[0] not in VALID:
+        sys.exit("usage: cl ttl [5m|1h|auto [DIR|%PANE] | default 5m|1h|auto]")
+    d = target_dir(a[1] if len(a) > 1 else None)
+    put(f"{d}/.claude/settings.local.json", a[0])
+    hit = [s for s in sessions() if s["cwd"] == d]
+    stuck = [s for s in hit if env_ttl(s["pid"])]
+    print(f"{d.replace(HOME, '~')}: TTL -> {a[0]}, from each session's next turn "
+          f"({len(hit)} running here). That turn rewrites the cache once.")
+    for s in stuck:
+        print(f"  ! pid {s['pid']} has CLAUDE_CODE_PROMPT_CACHE_TTL={env_ttl(s['pid'])} in its env; it won't switch")
+
+
+main(sys.argv[1:])

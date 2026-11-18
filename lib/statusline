@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""cl statusline - record the real 5-hour / weekly usage % (a statusLine command).
+
+Claude Code's statusLine command (install.sh wires it). Since
+~2.1.2xx its stdin JSON carries the account's plan limits, straight from the
+API's rate-limit headers:
+
+    "rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": <epoch>},
+                    "seven_day": {...}}
+
+`five_hour` is absent before the session's first response and once its
+resets_at has passed. Every Claude on the account sees the same numbers, but
+an idle one keeps re-rendering with the numbers of ITS last response, so each
+session gets its own file and its `changed` time only moves when the numbers
+do: the freshest reading is the file that changed last (claude_cache.usage()).
+
+Each reading is tagged with the account logged in when it was taken
+(claude_cache.account()), and usage() ignores other accounts' files. A session
+whose numbers did not move but whose tag would change - an idle Claude still
+re-rendering the OLD account's numbers after a /login switch - is not
+rewritten, so its stale numbers never get the new account's tag.
+
+It prints nothing, so Claude draws no status row. cl relay reads the readings
+to hold back near a limit; anything else (a tmux status pill, a keep-warm
+daemon) can read claude_cache.usage() too.
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import claude_cache                                                  # noqa: E402
+
+STATE = os.path.join(claude_cache.STATE_DIR, "usage")
+
+
+def main():
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    sid = d.get("session_id")
+    rl = d.get("rate_limits") or {}
+    if not sid or not rl:
+        return 0
+    rec = {k: [rl[k].get("used_percentage"), rl[k].get("resets_at")]
+           for k in ("five_hour", "seven_day") if rl.get(k)}
+    path = os.path.join(STATE, sid + ".json")
+    try:
+        with open(path) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        old = {}
+    if {k: old.get(k) for k in rec} == rec and old.get("changed"):
+        return 0
+    rec["account"] = claude_cache.account()
+    rec["changed"] = time.time()
+    os.makedirs(STATE, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

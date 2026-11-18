@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""cl checks -- run a project's own checks from Claude Code hooks.
+
+Opt-in per project, by dropping executable files in its root:
+
+  init.sh    SessionStart hook. Runs once when a session opens; its output
+             (first 40 lines) is handed to Claude as context. Use it for
+             "is the build dir fresh, is the service up, which TASKS are open".
+  check.sh   Stop hook. Runs when Claude ends a turn, only if the git tree
+             changed since the last passing run. Non-zero exit = Claude is
+             shown the last 30 lines and keeps working until it passes.
+             Keep it fast (lint, a quick test), not a full build.
+
+The project root is the nearest folder above the session's cwd that holds
+the file, stopping at $HOME (so ~/init.sh is never picked up from ~/dev/x).
+No file = the hook exits at once, costing nothing.
+
+  cl checks start|stop     (what the hooks call; reads hook JSON on stdin)
+  cl checks status [DIR]   which init.sh / check.sh a session in DIR would run
+"""
+import hashlib, json, os, subprocess, sys
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "cl-checks")
+
+
+def find(cwd, name):
+    d = os.path.abspath(cwd)
+    while True:
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+        if d in (HOME, "/") or not d.startswith(HOME):
+            return None
+        d = os.path.dirname(d)
+
+
+def run(script, timeout):
+    try:
+        r = subprocess.run([script], cwd=os.path.dirname(script), capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"{script} timed out after {timeout}s"
+
+
+def tree_key(root):
+    """Fingerprint of the working tree, so an unchanged tree isn't re-checked."""
+    try:
+        diff = subprocess.run(["git", "-C", root, "diff", "HEAD"], capture_output=True, timeout=10).stdout
+        new = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, timeout=10).stdout
+    except Exception:
+        return None
+    return hashlib.sha1(diff + b"\0" + new).hexdigest()
+
+
+def hook_input():
+    try:
+        return json.load(sys.stdin)
+    except Exception:
+        return {}
+
+
+def start():
+    h = hook_input()
+    s = find(h.get("cwd") or os.getcwd(), "init.sh")
+    if not s:
+        return 0
+    rc, out = run(s, 30)
+    lines = out.splitlines()
+    body = "\n".join(lines[:40]) + (f"\n... ({len(lines) - 40} more lines)" if len(lines) > 40 else "")
+    print(f"[{s.replace(HOME, '~')} exit {rc}]\n{body}")
+    return 0
+
+
+def stop():
+    h = hook_input()
+    if h.get("stop_hook_active"):          # already re-prompted once this turn: don't loop
+        return 0
+    s = find(h.get("cwd") or os.getcwd(), "check.sh")
+    if not s:
+        return 0
+    root = os.path.dirname(s)
+    key = tree_key(root)
+    os.makedirs(STATE, exist_ok=True)
+    mark = os.path.join(STATE, hashlib.sha1(root.encode()).hexdigest()[:16])
+    if key and os.path.exists(mark) and open(mark).read() == key:
+        return 0
+    rc, out = run(s, 90)
+    if rc == 0:
+        if key:
+            open(mark, "w").write(key)
+        return 0
+    tail = "\n".join(out.splitlines()[-30:])
+    print(f"{s.replace(HOME, '~')} failed (exit {rc}). Fix this before finishing:\n{tail}", file=sys.stderr)
+    return 2
+
+
+def status(d):
+    d = d or os.getcwd()
+    for n in ("init.sh", "check.sh"):
+        print(f"{n:9} {find(d, n) or '-'}")
+    return 0
+
+
+a = sys.argv[1:]
+cmd = a[0] if a else "status"
+if cmd == "start":
+    sys.exit(start())
+if cmd == "stop":
+    sys.exit(stop())
+if cmd == "status":
+    sys.exit(status(a[1] if len(a) > 1 else None))
+print(__doc__.strip())
