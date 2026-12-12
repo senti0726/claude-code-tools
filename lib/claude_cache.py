@@ -20,7 +20,8 @@ make a long streamed answer look younger than the cache really is.
 
 Not counted: subagent (sidechain) requests, which have caches of their own,
 and API errors - a request refused by a usage limit (`"error": "rate_limit"`)
-read nothing and refreshed nothing.
+read nothing and refreshed nothing. Nor are code mode's "isVirtual" entries:
+one per command a script runs, stamped when it ran, with zero usage.
 
 WHICH SESSION IS IN WHICH PANE. Claude keeps ~/.claude/sessions/<pid>.json
 with the session id (it follows /clear and /resume) and, when it runs inside
@@ -37,7 +38,8 @@ from datetime import datetime
 HOME = os.path.expanduser("~")
 SESSIONS = os.path.join(HOME, ".claude", "sessions")
 PROJECTS = os.path.join(HOME, ".claude", "projects")
-TAIL = 1 << 20          # bytes read from the end of a transcript
+TAIL = 1 << 20          # bytes read from the end of a transcript...
+TAIL_MAX = 1 << 25      # ...doubled up to this while it holds no real request
 TTL_DEFAULT = 3600
 
 _cache = {}             # transcript path -> ((mtime, size), state)
@@ -70,8 +72,43 @@ def read_state(path):
     hit = _cache.get(path)
     if hit and hit[0] == key:
         return hit[1]
+    tail = TAIL
+    while True:
+        state = _state_in_tail(path, st.st_size, tail)
+        if state or tail >= st.st_size or tail >= TAIL_MAX:
+            break
+        tail *= 2
+    _cache[path] = (key, state)
+    if len(_cache) > 200:
+        _cache.pop(next(iter(_cache)))
+    return state
+
+
+def last_usage(path):
+    """The usage block of the newest real main-chain answer, or None."""
+    size, tail = os.path.getsize(path), TAIL
+    while True:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - tail))
+            lines = f.read().splitlines()
+        for raw in reversed(lines):
+            if b'"usage"' not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("type") == "assistant" and not d.get("isSidechain") \
+                    and not d.get("isVirtual"):
+                return (d.get("message") or {}).get("usage")
+        if tail >= size or tail >= TAIL_MAX:
+            return None
+        tail *= 2
+
+
+def _state_in_tail(path, size, tail):
     with open(path, "rb") as f:
-        f.seek(max(0, st.st_size - TAIL))
+        f.seek(max(0, size - tail))
         lines = f.read().splitlines()
     state = None
     limited = None
@@ -85,7 +122,8 @@ def read_state(path):
             d = json.loads(raw)
         except ValueError:
             continue
-        if d.get("type") != "assistant" or d.get("isSidechain"):
+        if d.get("type") != "assistant" or d.get("isSidechain") \
+                or d.get("isVirtual"):
             continue
         if d.get("isApiErrorMessage"):
             if limited is None:
@@ -126,9 +164,6 @@ def read_state(path):
         if t is not None:
             state = {"last": t, "ttl": ttl or TTL_DEFAULT,
                      "limited": bool(limited), "ctx": ctx}
-    _cache[path] = (key, state)
-    if len(_cache) > 200:
-        _cache.pop(next(iter(_cache)))
     return state
 
 

@@ -17,6 +17,10 @@ tells the session to finish its step and run /handoff, which writes the
 handoff and starts the successor itself (`cl relay`).
 
 Context = the last main-thread model call's input + cache read + cache write.
+Code mode logs every command a script runs as a made-up assistant entry with
+zero usage, so entries that add up to 0 are skipped, and the search goes further
+back when the tail holds nothing else (read as 0, the first notice came as late
+as 343k).
 Silent (exit 0, no output) on any error: a guard must never block a tool.
 """
 import json
@@ -26,16 +30,25 @@ import sys
 
 LIMIT = int(os.environ.get("CL_CTX_LIMIT", "150000"))
 HARD = int(os.environ.get("CL_CTX_HARD", "200000"))
-TAIL = 2 * 1024 * 1024      # bytes of transcript searched for the last usage
+TAIL = 2 * 1024 * 1024      # bytes of transcript searched for the last usage...
+TAIL_MAX = 32 * 1024 * 1024  # ...doubled up to this while no real one is found
 STATE_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
     "claude-ctx-guard")
 
 
 def last_context(path):
+    size, tail = os.path.getsize(path), TAIL
+    while True:
+        ctx = context_in_tail(path, size, tail)
+        if ctx or tail >= size or tail >= TAIL_MAX:
+            return ctx
+        tail *= 2
+
+
+def context_in_tail(path, size, tail):
     with open(path, "rb") as f:
-        f.seek(0, 2)
-        f.seek(max(0, f.tell() - TAIL))
+        f.seek(max(0, size - tail))
         lines = f.read().splitlines()
     for raw in reversed(lines):
         if b'"usage"' not in raw:
@@ -47,9 +60,11 @@ def last_context(path):
         if e.get("type") != "assistant" or e.get("isSidechain"):
             continue
         u = (e.get("message") or {}).get("usage")
-        if u:
-            return (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-                    + u.get("cache_creation_input_tokens", 0))
+        ctx = sum(u.get(k) or 0 for k in (
+            "input_tokens", "cache_read_input_tokens",
+            "cache_creation_input_tokens")) if u else 0
+        if ctx:
+            return ctx
     return 0
 
 
