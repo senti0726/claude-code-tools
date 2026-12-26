@@ -10,21 +10,22 @@
 
 Run by a session as the last step of /handoff. The successor opens in a new
 tmux window in the same folder (or joined into CL_RELAY_JOIN's window) without
-taking focus, named
-"<this session's name>-02" (-03, ...) and told "Read HANDOFF and continue. Keep going ..."
-This session's pane stops being kept warm: its work is done.
+taking focus, named "<this session's name>-02" (-03, ...; after the handoff
+file when run outside a session) and told "Read HANDOFF and continue. Keep
+going ...". Exit 0: started and seen to read the handoff; 2: held back;
+3: opened, but no prompt seen.
 
 It holds back (exit 2, notification sent, nothing started) when:
 - --blocked: the successor would only sit waiting for the user;
-- the 5-hour usage is at the "5h" knob (default 85 %, the user's "about
-  85+") or more, or the week's at the "week" knob (default 95 %);
+- the 5-hour usage is at the "5h" knob (default 85 %) or more, or the
+  week's at the "week" knob (default 95 %);
 - the relay count is used up: "none" holds every handoff, N allows N
   relays per chain (the successor's -NN name says which relay it is: -02 is
   the 1st), "night" relays until the next MORNING (CL_RELAY_MORNING, 08:00)
   after it was set, and "unlimited" (the default) never holds;
-- the chain stalled: no new commit in the handoff's project (handoffs not
-  counted) since the previous relay, whose commit rides to the successor as
-  CL_RELAY_HEAD. Outside a git repo there is no stall check.
+- the chain stalled: no new commit in the handoff's project (handoff .md
+  files not counted) since the previous relay, whose commit rides to the
+  successor as CL_RELAY_HEAD. Outside a git repo there is no stall check.
 
 No limit on chain length by default: in practice stalls are the real risk,
 not long chains. The count knob is for a night you want bounded on purpose.
@@ -45,6 +46,8 @@ Env: CL_RELAY_CLAUDE (default "claude"), CL_RELAY_TARGET / CL_RELAY_JOIN (see
 above), CL_RELAY_NOTIFY (default "notify-send"; "" = none), CL_RELAY_DRY=1
 prints the launch instead of running it.
 """
+import glob
+import json
 import os
 import re
 import shlex
@@ -63,13 +66,16 @@ CONFIRM_S = 90
 
 
 def tmux(*a):
-    r = subprocess.run(["tmux", *a], capture_output=True, text=True)
+    """tmux's output, or "" when it failed or is not installed."""
+    try:
+        r = subprocess.run(["tmux", *a], capture_output=True, text=True)
+    except OSError:
+        return ""
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def session_name(path):
-    """The /rename or --name title, else the latest auto title (as ctx-guard)."""
-    import json
+    """The /rename or --name title, else the latest auto title."""
     custom = auto = None
     try:
         with open(path, "rb") as f:
@@ -100,12 +106,13 @@ def successor(name):
 def project_head(handoff):
     """Last commit touching the handoff's project (the folder above the one
     holding handoffs, e.g. docs/area for docs/area/handoff/X.md),
-    leaving out the handoff folder itself: every hop commits its handoff, and
-    other sessions commit elsewhere in the repo. "" outside a git repo."""
+    leaving out the Markdown files directly in the handoff folder: every hop
+    commits its handoff, and other sessions commit elsewhere in the repo. ""
+    outside a git repo."""
     folder = os.path.dirname(handoff)
     r = subprocess.run(["git", "-C", os.path.dirname(folder), "log", "-1",
                         "--format=%H", "--", ".",
-                        f":(exclude){os.path.basename(folder)}"],
+                        f":(exclude,glob){os.path.basename(folder)}/*.md"],
                        capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
 
@@ -123,10 +130,10 @@ def handoff_ttl(path):
     return None
 
 
-def hold(title, why):
+def hold(prompt, why):
     """Don't start a successor: say so here and as a notification."""
     print(f"cl relay: NOT started - {why}")
-    print(f"cl relay: paste it yourself later: {title}")
+    print(f"cl relay: paste it yourself later: {prompt}")
     if NOTIFY:
         try:
             subprocess.run([*shlex.split(NOTIFY), "Claude handoff waiting", why],
@@ -197,6 +204,58 @@ def set_cmd(args):
     return 0
 
 
+def reason_to_hold(knobs, gen, head):
+    """Why no successor should start right now, or None."""
+    why = count_hold(knobs, gen)
+    if why:
+        return why
+    if head and os.environ.get("CL_RELAY_HEAD") == head:
+        return (f"stalled: no project commit since the last relay ({head[:7]}); "
+                f"look before continuing")
+    u = claude_cache.usage()
+    if u and not u["stale"] and u["pct"] >= knobs["pct"]:
+        return f"5-hour usage is {u['pct']} % (stops at {knobs['pct']})"
+    if u and not u["week_stale"] and (u["week_pct"] or 0) >= knobs["week_pct"]:
+        return f"weekly usage is {u['week_pct']} % (stops at {knobs['week_pct']})"
+    return None
+
+
+def launch_command(cwd, name, prompt, head, ttl):
+    """The shell line the new tmux window runs; the shell stays open after Claude."""
+    env = f"CL_RELAY_HEAD={head} " if head else ""
+    if ttl:
+        env += f"CLAUDE_CODE_PROMPT_CACHE_TTL={ttl} "
+    inner = (f"cd {shlex.quote(cwd)} && {env}{CLAUDE} --name {shlex.quote(name)} "
+             f"{shlex.quote(prompt)}; exec bash")
+    return f"bash -ic {shlex.quote(inner)}"
+
+
+def join_window(pane):
+    """Move the new pane into JOIN's window, tiled, keeping a zoomed pane zoomed."""
+    zoomed = tmux("display", "-p", "-t", JOIN,
+                  "#{window_zoomed_flag} #{pane_id}").split()
+    tmux("select-layout", "-t", JOIN, "tiled")
+    tmux("join-pane", "-d", "-s", pane, "-t", JOIN)
+    tmux("select-layout", "-t", JOIN, "tiled")
+    if zoomed[:1] == ["1"]:
+        tmux("resize-pane", "-Z", "-t", zoomed[1])
+
+
+def prompt_seen(shown, since, own):
+    """Does a transcript written after `since` name the handoff? Not `own`,
+    this session's: it names the handoff too, having just run cl relay on it."""
+    for p in glob.glob(os.path.join(claude_cache.PROJECTS, "*", "*.jsonl")):
+        try:
+            if p == own or os.path.getmtime(p) < since:
+                continue
+            with open(p, "rb") as f:
+                if shown.encode() in f.read(65536):
+                    return True
+        except OSError:
+            pass  # ok: transcript gone or rotated; the next poll retries
+    return False
+
+
 def main(argv):
     if argv[:1] == ["set"]:
         return set_cmd(argv[1:])
@@ -214,89 +273,47 @@ def main(argv):
         print("cl relay: CL_RELAY_OFF=1 here (e.g. a queued worker that hands "
               "over another way), not relaying")
         return 1
-    home = os.path.expanduser("~")
-    shown = handoff.replace(home, "~", 1)
+    home = claude_cache.HOME + "/"
+    shown = "~/" + handoff[len(home):] if handoff.startswith(home) else handoff
     prompt = (f"Read {shown} and continue. Keep going step to step; stop only "
               f"for something that needs me.")
 
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    path = claude_cache.transcript_of(sid) if sid else None
-    name, gen = successor(session_name(path) if path else
-                            os.path.basename(handoff)[:-3])
-    if blocked:
-        hold(prompt, f"needs you: {blocked}")
-    knobs = claude_cache.relay_settings()
-    why = count_hold(knobs, gen)
+    own = claude_cache.transcript_of(sid) if sid else None
+    if own:
+        name, gen = successor(session_name(own))
+    else:                   # the file name may end in a date: that is no -NN
+        stem = os.path.splitext(os.path.basename(handoff))[0]
+        name, gen = f"{stem}-02", 2
+    head = project_head(handoff)
+    why = (f"needs you: {blocked}" if blocked else
+           reason_to_hold(claude_cache.relay_settings(), gen, head))
     if why:
         hold(prompt, why)
-    head = project_head(handoff)
-    if head and os.environ.get("CL_RELAY_HEAD") == head:
-        hold(prompt, f"stalled: no project commit since the last relay ({head[:7]}); "
-                     f"look before continuing")
-    u = claude_cache.usage()
-    if u and not u.get("stale") and u["pct"] >= knobs["pct"]:
-        hold(prompt, f"5-hour usage is {u['pct']} % (stops at {knobs['pct']})")
-    if u and not u.get("week_stale") and (u.get("week_pct") or 0) >= knobs["week_pct"]:
-        hold(prompt, f"weekly usage is {u['week_pct']} % "
-                     f"(stops at {knobs['week_pct']})")
 
     cwd = os.getcwd()
-    env = f"CL_RELAY_HEAD={head} " if head else ""
     ttl = handoff_ttl(handoff)
-    if ttl:
-        env += f"CLAUDE_CODE_PROMPT_CACHE_TTL={ttl} "
-    inner = (f"cd {shlex.quote(cwd)} && {env}{CLAUDE} --name {shlex.quote(name)} "
-             f"{shlex.quote(prompt)}; exec bash")
-    cmd = f"bash -ic {shlex.quote(inner)}"
+    cmd = launch_command(cwd, name, prompt, head, ttl)
     if os.environ.get("CL_RELAY_DRY") == "1":
         print(f"cl relay: would run in {TARGET or 'the current tmux session'}: {cmd}")
         return 0
+    start = time.time()
     pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", *(["-t", TARGET] if TARGET else []),
                 "-c", cwd, "-n", name[:20], cmd)
     if not pane:
-        hold(prompt, "tmux could not open a window")
+        hold(prompt, "tmux could not open a window (is it running?)")
     if JOIN:
-        zoomed = tmux("display", "-p", "-t", JOIN,
-                      "#{window_zoomed_flag} #{pane_id}").split()
-        tmux("select-layout", "-t", JOIN, "tiled")
-        tmux("join-pane", "-d", "-s", pane, "-t", JOIN)
-        tmux("select-layout", "-t", JOIN, "tiled")
-        if zoomed[:1] == ["1"]:
-            tmux("resize-pane", "-Z", "-t", zoomed[1])
-    me = os.environ.get("TMUX_PANE")
-    if me:
-        tmux("set", "-p", "-t", me, "@cache_warm", "0")
-        tmux("set", "-p", "-t", me, "@cache_auto_off", "1")
-
-    # Confirmed only once a transcript names the handoff: the prompt was sent.
-    start = time.time()
+        join_window(pane)
     while time.time() - start < CONFIRM_S:
         time.sleep(3)
-        for p in _recent(start):
-            try:
-                with open(p, "rb") as f:
-                    if shown.encode() in f.read(65536):
-                        print(f"cl relay: started \"{name}\" in {pane}"
-                              + (f" with a {ttl} cache" if ttl else "")
-                              + f", prompt sent: {prompt}")
-                        return 0
-            except OSError:
-                pass  # ok: transcript rotated mid-read; the next poll retries
+        if prompt_seen(shown, start, own):
+            print(f"cl relay: started \"{name}\" in {pane}"
+                  + (f" with a {ttl} cache" if ttl else "")
+                  + f", prompt sent: {prompt}")
+            return 0
     print(f"cl relay: opened {pane} but saw no prompt sent within {CONFIRM_S} s"
           f" - check that pane")
     return 3
-
-
-def _recent(since):
-    import glob
-    out = []
-    for p in glob.glob(os.path.join(claude_cache.PROJECTS, "*", "*.jsonl")):
-        try:
-            if os.path.getmtime(p) >= since:
-                out.append(p)
-        except OSError:
-            pass  # ok: transcript gone between glob and stat
-    return out
 
 
 if __name__ == "__main__":

@@ -21,8 +21,8 @@ re-rendering the OLD account's numbers after a /login switch - is not
 rewritten, so its stale numbers never get the new account's tag.
 
 It prints nothing, so Claude draws no status row. cl relay reads the readings
-to hold back near a limit; anything else (a tmux status pill, a keep-warm
-daemon) can read claude_cache.usage() too.
+to hold back near a limit; anything else (a tmux status line, say) can call
+claude_cache.usage() too.
 """
 import json
 import os
@@ -44,8 +44,11 @@ def main():
     rl = d.get("rate_limits") or {}
     if not sid or not rl:
         return 0
-    rec = {k: [rl[k].get("used_percentage"), rl[k].get("resets_at")]
-           for k in ("five_hour", "seven_day") if rl.get(k)}
+    rec = {k: [rl[k]["used_percentage"], rl[k].get("resets_at")]
+           for k in ("five_hour", "seven_day")
+           if (rl.get(k) or {}).get("used_percentage") is not None}
+    if not rec:
+        return 0
     path = os.path.join(STATE, sid + ".json")
     try:
         with open(path) as f:

@@ -7,18 +7,23 @@ Opt-in per project, by dropping executable files in its root:
              (first 40 lines) is handed to Claude as context. Use it for
              "is the build dir fresh, is the service up, which TASKS are open".
   check.sh   Stop hook. Runs when Claude ends a turn, only if the git tree
-             changed since the last passing run. Non-zero exit = Claude is
-             shown the last 30 lines and keeps working until it passes.
-             Keep it fast (lint, a quick test), not a full build.
+             changed since the last passing run (outside git: every time).
+             Non-zero exit = Claude is shown the last 30 lines and sent back
+             to fix it, once per turn, so a check that cannot pass does not
+             loop. Keep it fast (lint, a quick test), not a full build.
 
-The project root is the nearest folder above the session's cwd that holds
-the file, stopping at $HOME (so ~/init.sh is never picked up from ~/dev/x).
-No file = the hook exits at once, costing nothing.
+The project root is the nearest folder at or above the session's cwd that
+holds the file, stopping below $HOME (so ~/init.sh is never picked up from
+~/dev/x, only by a session in ~ itself). No file = the hook exits at once.
 
   cl checks start|stop     (what the hooks call; reads hook JSON on stdin)
   cl checks status [DIR]   which init.sh / check.sh a session in DIR would run
 """
-import hashlib, json, os, subprocess, sys
+import hashlib
+import json
+import os
+import subprocess
+import sys
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "cl-checks")
@@ -30,28 +35,39 @@ def find(cwd, name):
         p = os.path.join(d, name)
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
-        if d in (HOME, "/") or not d.startswith(HOME):
-            return None
         d = os.path.dirname(d)
+        if not d.startswith(HOME + "/"):
+            return None
 
 
 def run(script, timeout):
     try:
         r = subprocess.run([script], cwd=os.path.dirname(script), capture_output=True,
-                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+                           text=True, errors="replace", timeout=timeout,
+                           stdin=subprocess.DEVNULL)
         return r.returncode, (r.stdout + r.stderr).strip()
     except subprocess.TimeoutExpired:
         return 124, f"{script} timed out after {timeout}s"
+    except OSError as e:
+        return 126, f"could not run it: {e.strerror} (is its first line a #! line?)"
 
 
 def tree_key(root):
-    """Fingerprint of the working tree, so an unchanged tree isn't re-checked."""
+    """Fingerprint of the working tree, so an unchanged tree isn't re-checked.
+    None (= always check) outside git or before the first commit."""
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], capture_output=True,
+                              timeout=10, check=True).stdout
     try:
-        diff = subprocess.run(["git", "-C", root, "diff", "HEAD"], capture_output=True, timeout=10).stdout
-        new = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, timeout=10).stdout
-    except Exception:
+        # HEAD: a commit made during the turn leaves the tree as clean as before.
+        parts = [git("rev-parse", "HEAD"), git("diff", "HEAD"), git("status", "--porcelain")]
+        # None of those shows what is inside an untracked file: size and mtime stand in.
+        for p in git("ls-files", "-oz", "--exclude-standard").split(b"\0")[:-1]:
+            st = os.lstat(os.path.join(os.fsencode(root), p))
+            parts.append(b"%s %d %d" % (p, st.st_size, st.st_mtime_ns))
+    except (OSError, subprocess.SubprocessError):
         return None
-    return hashlib.sha1(diff + b"\0" + new).hexdigest()
+    return hashlib.sha1(b"\0".join(parts)).hexdigest()
 
 
 def hook_input():
@@ -103,12 +119,17 @@ def status(d):
     return 0
 
 
-a = sys.argv[1:]
-cmd = a[0] if a else "status"
-if cmd == "start":
-    sys.exit(start())
-if cmd == "stop":
-    sys.exit(stop())
-if cmd == "status":
-    sys.exit(status(a[1] if len(a) > 1 else None))
-print(__doc__.strip())
+def main(args):
+    cmd = args[0] if args else "status"
+    if cmd == "start":
+        return start()
+    if cmd == "stop":
+        return stop()
+    if cmd == "status":
+        return status(args[1] if len(args) > 1 else None)
+    print(__doc__.strip())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

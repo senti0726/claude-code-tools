@@ -17,10 +17,18 @@ Two costs to know:
     context at the new price (1h = 2x input, 5m = 1.25x). So switch BEFORE a
     long break only if you'd otherwise come back cold, not "just in case".
 """
-import glob, json, os, re, sys, tempfile
+import glob
+import json
+import os
+import re
+import sys
+import tempfile
 
-HOME = os.path.expanduser("~")
-USER = f"{HOME}/.claude/settings.json"
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import claude_cache                                                  # noqa: E402
+
+HOME = claude_cache.HOME
+USER = os.path.join(claude_cache.CLAUDE_DIR, "settings.json")
 VALID = {"5m", "1h", "auto"}
 
 
@@ -30,9 +38,12 @@ def load(path):
             return json.load(f)
     except FileNotFoundError:
         return {}
+    except ValueError as e:
+        raise ValueError(f"cl ttl: {path} is not valid JSON ({e})") from None
 
 
 def save(path, data):
+    path = os.path.realpath(path)       # a symlink (dotfiles) stays one
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".ttl-")
     with os.fdopen(fd, "w") as f:
@@ -45,7 +56,7 @@ def save(path, data):
 
 def sessions():
     out = []
-    for p in glob.glob(f"{HOME}/.claude/sessions/*.json"):
+    for p in glob.glob(os.path.join(claude_cache.SESSIONS, "*.json")):
         try:
             s = json.load(open(p))
             os.kill(int(s["pid"]), 0)
@@ -74,15 +85,21 @@ def configured(cwd, pid=None):
     for path, where in ((f"{cwd}/.claude/settings.local.json", "folder"),
                         (f"{cwd}/.claude/settings.json", "folder (shared)"),
                         (USER, "default")):
-        v = load(path).get("promptCacheTtl")
+        try:
+            v = load(path).get("promptCacheTtl")
+        except ValueError as e:         # one broken file must not hide the list
+            print(e, file=sys.stderr)
+            continue
         if v:
             return v, where
     return "auto", "auto = 1h on the subscription"
 
 
-def last_real(cwd, sid):
-    slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
-    path = f"{HOME}/.claude/projects/{slug}/{sid}.jsonl"
+def last_real(sid):
+    """The TTL the session's newest cache write really used: 5m, 1h or -."""
+    path = claude_cache.transcript_of(sid)
+    if not path:
+        return "-"
     try:
         with open(path, "rb") as f:
             f.seek(max(0, os.path.getsize(path) - 400_000))
@@ -105,8 +122,13 @@ def status():
     for s in sorted(rows, key=lambda r: r.get("tmux") or ""):
         v, where = configured(s["cwd"], s["pid"])
         cwd = s["cwd"].replace(HOME, "~")
-        print(f"{s['pane'] or '-':>5}  {s.get('name','')[:22]:22}  {cwd[:34]:34}  set {v:<4} ({where})  last turn {last_real(s['cwd'], s['sessionId'])}")
-    print(f"\ndefault: {load(USER).get('promptCacheTtl', 'auto')}   change: cl ttl 5m|1h [DIR|%PANE]")
+        print(f"{s['pane'] or '-':>5}  {s.get('name', '')[:22]:22}  {cwd[:34]:34}  "
+              f"set {v:<4} ({where})  last turn {last_real(s['sessionId'])}")
+    try:
+        default = load(USER).get("promptCacheTtl", "auto")
+    except ValueError:
+        default = "unreadable"
+    print(f"\ndefault: {default}   change: cl ttl 5m|1h [DIR|%PANE]")
 
 
 def target_dir(arg):
@@ -124,7 +146,10 @@ def target_dir(arg):
 
 
 def put(path, value):
-    data = load(path)
+    try:
+        data = load(path)
+    except ValueError as e:
+        sys.exit(f"{e}; fix it first")
     if value == "auto":
         data.pop("promptCacheTtl", None)
     else:
@@ -154,4 +179,5 @@ def main(a):
         print(f"  ! pid {s['pid']} has CLAUDE_CODE_PROMPT_CACHE_TTL={env_ttl(s['pid'])} in its env; it won't switch")
 
 
-main(sys.argv[1:])
+if __name__ == "__main__":
+    main(sys.argv[1:])

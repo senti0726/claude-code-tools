@@ -16,7 +16,7 @@ Only Claude's own injected turns are touched: the hook input's `source` is
 "system" for auto-continuations (also for task notifications and peer
 messages), and the gate additionally needs the session's last model entry to
 be a usage-limit refusal (`"error": "rate_limit"`). Anything typed by a person,
-or by a keep-warm script, has source "user" and is never blocked.
+or sent by a script through tmux, has source "user" and is never blocked.
 
 Warm/cold comes from claude_cache.py: last successful request + its TTL. A
 limit usually lasts hours and nothing can keep a cache warm through it (every

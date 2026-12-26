@@ -3,13 +3,12 @@
 
 A Claude Code PostToolUse hook (install.sh wires it).
 
-Why: every model call re-sends the whole
-conversation as cache reads, so a session's cost grows with its context size
-times its number of calls. One long session ran to 368k context in 201
+Why: every model call re-sends the whole conversation as cache reads, so a
+session's cost grows with its context size times its number of calls. One long session ran to 368k context in 201
 calls: 49M cache-read tokens, ~84% of its cost. Handing over at 150k would have
 cut that by ~30%. Simulated limits: 100k loses (the successor's re-reading
-dominates), 150k-200k is the flat bottom, never handing over is worst. The
-"~150k, write a handoff" line in ~/.claude/CLAUDE.md never fired by itself.
+dominates), 150k-200k is the flat bottom, never handing over is worst. A
+"write a handoff at ~150k" line in CLAUDE.md never fired by itself.
 
 What it does, once per stage per session (state in STATE_DIR): at LIMIT
 (CL_CTX_LIMIT, default 150000), then firmer at HARD (CL_CTX_HARD, 200000), it
@@ -25,11 +24,18 @@ Silent (exit 0, no output) on any error: a guard must never block a tool.
 """
 import json
 import os
-import re
 import sys
 
-LIMIT = int(os.environ.get("CL_CTX_LIMIT", "150000"))
-HARD = int(os.environ.get("CL_CTX_HARD", "200000"))
+
+def env_int(name, default):
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+LIMIT = env_int("CL_CTX_LIMIT", 150_000)
+HARD = env_int("CL_CTX_HARD", 200_000)
 TAIL = 2 * 1024 * 1024      # bytes of transcript searched for the last usage...
 TAIL_MAX = 32 * 1024 * 1024  # ...doubled up to this while no real one is found
 STATE_DIR = os.path.join(
@@ -68,6 +74,19 @@ def context_in_tail(path, size, tail):
     return 0
 
 
+def notice(ctx, stage, first):
+    if stage == "limit":
+        when = "Finish the step you are in"
+    else:
+        when = (("" if first else "This is the second notice: ")
+                + "hand over at the very next safe point, ahead of any new "
+                "work. Finish the current step")
+    return (f"[ctx-guard] Context is ~{ctx // 1000}k tokens; every call "
+            f"re-sends all of it. {when} (or bring it to a safe state: commit "
+            "what is verified, revert what isn't), then run the /handoff skill: "
+            "it writes the handoff and starts the next session itself "
+            "with `cl relay`.")
+
 
 def main():
     try:
@@ -86,17 +105,10 @@ def main():
         mark = os.path.join(STATE_DIR, f"{sid}.{stage}")
         if os.path.exists(mark):
             return
-        msg = (f"[ctx-guard] Context is ~{ctx // 1000}k tokens; every call "
-              "re-sends all of it. " + (
-                  "Finish the step you are in" if stage == "limit" else
-                  "This is the second notice: hand over at the very next "
-                  "safe point, ahead of any new work. Finish the current "
-                  "step") + " (or bring it to a safe state: commit what is "
-              "verified, revert what isn't), then run the /handoff skill: "
-              "it writes the handoff and starts the next session itself "
-              "with `cl relay`.")
+        first = not os.path.exists(os.path.join(STATE_DIR, f"{sid}.limit"))
         print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": msg}}))
+            "hookEventName": "PostToolUse",
+            "additionalContext": notice(ctx, stage, first)}}))
         open(mark, "w").close()
     except Exception:  # ok: a guard must never break a tool call
         pass
