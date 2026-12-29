@@ -22,7 +22,7 @@ Python 3 standard library and bash only; `cl relay` needs tmux.
 ## Install
 
 ```bash
-git clone <this repo> ~/src/claude-code-tools && ~/src/claude-code-tools/install.sh
+git clone https://github.com/senti0726/claude-code-tools ~/src/claude-code-tools && ~/src/claude-code-tools/install.sh
 ```
 
 `install.sh` links `~/.local/bin/cl` and `~/.claude/skills/handoff` to the checkout and merges the hooks and the statusLine into `~/.claude/settings.json` (the previous version is kept as `settings.json.bak`; an existing statusLine is never replaced). It stops if you already have another `cl` in `~/.local/bin`, and leaves a `handoff` skill of your own alone. Re-running it is safe. `./install.sh --no-hooks` installs only the command and the skill. If you use `CLAUDE_CONFIG_DIR`, the installer and the tools follow it.
